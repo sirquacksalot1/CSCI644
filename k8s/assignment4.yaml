@@ -1,0 +1,315 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: app-config
+data:
+  QUOTES_API: "http://quoteservice:5000"
+  MONGO_HOST: "mongodb"
+  MONGO_PORT: "27017"
+  MONGO_AUTH_SOURCE: "admin"
+  MONGO_DB: "quote_db"
+  MONGO_COLLECTION: "quote_tb"
+  REDIS_HOST: "redis"
+  REDIS_PORT: "6379"
+  APP_ENV: "production"
+  APP_VERSION: "1.1.0"
+  BUILD_SHA: "assignment4"
+  BUILD_TIME: "local"
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: mongo-data
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mongodb
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels: {app: mongodb}
+  template:
+    metadata:
+      labels: {app: mongodb}
+    spec:
+      containers:
+        - name: mongodb
+          image: mongo:9
+          ports:
+            - containerPort: 27017
+          envFrom:
+            - secretRef: {name: mongo-credentials}
+          volumeMounts:
+            - name: data
+              mountPath: /data/db
+          readinessProbe:
+            exec:
+              command: ["/bin/sh", "-ec", 'mongosh --quiet -u "$MONGO_INITDB_ROOT_USERNAME" -p "$MONGO_INITDB_ROOT_PASSWORD" --authenticationDatabase admin --eval "db.adminCommand({ping:1})" >/dev/null']
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 6
+          livenessProbe:
+            exec:
+              command: ["/bin/sh", "-ec", 'mongosh --quiet -u "$MONGO_INITDB_ROOT_USERNAME" -p "$MONGO_INITDB_ROOT_PASSWORD" --authenticationDatabase admin --eval "db.adminCommand({ping:1})" >/dev/null']
+            initialDelaySeconds: 30
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 6
+      volumes:
+        - name: data
+          persistentVolumeClaim: {claimName: mongo-data}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mongodb
+spec:
+  selector: {app: mongodb}
+  ports:
+    - port: 27017
+      targetPort: 27017
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: redis
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: redis}
+  template:
+    metadata:
+      labels: {app: redis}
+    spec:
+      containers:
+        - name: redis
+          image: redis:7-alpine
+          ports:
+            - containerPort: 6379
+          readinessProbe:
+            exec:
+              command: ["redis-cli", "ping"]
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          livenessProbe:
+            exec:
+              command: ["redis-cli", "ping"]
+            initialDelaySeconds: 10
+            periodSeconds: 10
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: redis
+spec:
+  selector: {app: redis}
+  ports:
+    - port: 6379
+      targetPort: 6379
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: mongo-seed
+spec:
+  backoffLimit: 5
+  template:
+    spec:
+      restartPolicy: OnFailure
+      containers:
+        - name: seed
+          image: mongo:9
+          env:
+            - name: MONGO_USER
+              valueFrom:
+                secretKeyRef: {name: mongo-credentials, key: MONGO_INITDB_ROOT_USERNAME}
+            - name: MONGO_PASSWORD
+              valueFrom:
+                secretKeyRef: {name: mongo-credentials, key: MONGO_INITDB_ROOT_PASSWORD}
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              for i in $(seq 1 60); do
+                if mongosh --quiet --host mongodb -u "$MONGO_USER" -p "$MONGO_PASSWORD" --authenticationDatabase admin --eval "db.adminCommand({ping:1})" >/dev/null 2>&1; then
+                  exec mongosh --quiet --host mongodb -u "$MONGO_USER" -p "$MONGO_PASSWORD" --authenticationDatabase admin /seed/init-db.js
+                fi
+                sleep 2
+              done
+              echo "MongoDB was not ready for seeding" >&2
+              exit 1
+          volumeMounts:
+            - name: seed-script
+              mountPath: /seed
+              readOnly: true
+      volumes:
+        - name: seed-script
+          configMap: {name: mongo-seed-script}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: quoteservice
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: quoteservice}
+  template:
+    metadata:
+      labels: {app: quoteservice}
+    spec:
+      containers:
+        - name: quoteservice
+          image: csci644-quoteservice:a4
+          imagePullPolicy: Never
+          ports:
+            - containerPort: 5000
+          envFrom:
+            - configMapRef: {name: app-config}
+          env:
+            - name: MONGO_USER
+              valueFrom:
+                secretKeyRef: {name: mongo-credentials, key: MONGO_INITDB_ROOT_USERNAME}
+            - name: MONGO_PASSWORD
+              valueFrom:
+                secretKeyRef: {name: mongo-credentials, key: MONGO_INITDB_ROOT_PASSWORD}
+          livenessProbe:
+            httpGet: {path: /healthz, port: 5000}
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          readinessProbe:
+            httpGet: {path: /readyz, port: 5000}
+            initialDelaySeconds: 5
+            periodSeconds: 5
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: quoteservice
+spec:
+  selector: {app: quoteservice}
+  ports:
+    - port: 5000
+      targetPort: 5000
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: apigateway
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: apigateway}
+  template:
+    metadata:
+      labels: {app: apigateway}
+    spec:
+      containers:
+        - name: apigateway
+          image: csci644-apigateway:a4
+          imagePullPolicy: Never
+          ports:
+            - containerPort: 3000
+          envFrom:
+            - configMapRef: {name: app-config}
+          livenessProbe:
+            httpGet: {path: /api/healthz, port: 3000}
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          readinessProbe:
+            httpGet: {path: /api/readyz, port: 3000}
+            initialDelaySeconds: 5
+            periodSeconds: 5
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: apigateway
+spec:
+  selector: {app: apigateway}
+  ports:
+    - port: 3000
+      targetPort: 3000
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: frontend
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: frontend}
+  template:
+    metadata:
+      labels: {app: frontend}
+    spec:
+      containers:
+        - name: frontend
+          image: csci644-frontend:a4
+          imagePullPolicy: Never
+          ports:
+            - containerPort: 80
+          livenessProbe:
+            httpGet: {path: /, port: 80}
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          readinessProbe:
+            httpGet: {path: /, port: 80}
+            initialDelaySeconds: 2
+            periodSeconds: 5
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: frontend
+spec:
+  selector: {app: frontend}
+  ports:
+    - port: 80
+      targetPort: 80
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: nginx
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: nginx}
+  template:
+    metadata:
+      labels: {app: nginx}
+    spec:
+      containers:
+        - name: nginx
+          image: csci644-nginx:a4
+          imagePullPolicy: Never
+          ports:
+            - containerPort: 80
+          livenessProbe:
+            httpGet: {path: /, port: 80}
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          readinessProbe:
+            httpGet: {path: /api/readyz, port: 80}
+            initialDelaySeconds: 5
+            periodSeconds: 5
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: nginx
+spec:
+  type: ClusterIP
+  selector: {app: nginx}
+  ports:
+    - port: 80
+      targetPort: 80
