@@ -1,0 +1,68 @@
+name: Frontend CI/CD
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "simple-microservice-example-main/FrontendApplication/**"
+      - ".github/workflows/frontend-cicd.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  IMAGE: ghcr.io/${{ github.repository_owner }}/csci644-frontend
+
+jobs:
+  lint:
+    name: Linting
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check JavaScript syntax
+        run: node --check simple-microservice-example-main/FrontendApplication/src/script.js
+
+  test:
+    name: Testing
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run frontend test
+        working-directory: simple-microservice-example-main/FrontendApplication
+        run: npm test
+
+  build:
+    name: Building
+    needs: [lint, test]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Docker image
+        run: docker build -t csci644-frontend:${{ github.sha }} simple-microservice-example-main/FrontendApplication
+      - name: Save image for deployment
+        run: docker save csci644-frontend:${{ github.sha }} -o frontend-image.tar
+      - uses: actions/upload-artifact@v4
+        with:
+          name: frontend-image
+          path: frontend-image.tar
+          retention-days: 1
+
+  deploy:
+    name: Deployment
+    needs: build
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: frontend-image
+      - name: Load tested image
+        run: docker load -i frontend-image.tar
+      - name: Log in to GitHub Container Registry
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+      - name: Publish latest (only after successful stages)
+        run: |
+          docker tag csci644-frontend:${{ github.sha }} "${IMAGE,,}:latest"
+          docker push "${IMAGE,,}:latest"
