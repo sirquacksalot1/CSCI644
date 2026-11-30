@@ -97,6 +97,7 @@
   connection: ssh
   remote_user: csci644
   gather_facts: no
+  become: yes
   vars:
     ansible_ssh_private_key_file: ./id_ed25519
     ansible_python_interpreter: "/usr/bin/python3"
@@ -104,6 +105,12 @@
     - name: Display the instance facts
       debug:
         var: ansible_facts
+    - name: Install python 3.12-venv
+      ansible.builtin.apt:
+        name: python3.12-venv
+        state: present
+        update_cache: yes
+        cache_valid_time: 3600
     - name: Delete existing Simple Microservice directory if it exists
       ansible.builtin.file:
         path: /home/csci644/SimpleMicroservice
